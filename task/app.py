@@ -5,6 +5,7 @@ from langchain_community.vectorstores import FAISS
 from langchain_core.messages import SystemMessage, HumanMessage
 from langchain_core.vectorstores import VectorStore
 from langchain_openai import AzureOpenAIEmbeddings, AzureChatOpenAI
+from openai import azure_endpoint
 from pydantic import SecretStr
 from task._constants import DIAL_URL, API_KEY
 
@@ -35,6 +36,7 @@ class MicrowaveRAG:
     def __init__(self, embeddings: AzureOpenAIEmbeddings, llm_client: AzureChatOpenAI):
         self.llm_client = llm_client
         self.embeddings = embeddings
+        self.vector_store_path = "microwave_faiss_index"
         self.vectorstore = self._setup_vectorstore()
 
     def _setup_vectorstore(self) -> VectorStore:
@@ -52,10 +54,33 @@ class MicrowaveRAG:
         #  - Otherwise:
         #       - Create new index
         #  Return create vectorstore
-        return None
+        if os.path.exists(self.vector_store_path):
+            vectorstore = FAISS.load_local(
+                folder_path=self.vector_store_path,
+                embeddings=self.embeddings,
+                allow_dangerous_deserialization=True,
+            )
+            print("Loaded existing microwave faiss index")
+        else:
+            vectorstore = self._create_new_index()
+            print("✅ RAG system initialized successfully!")
+
+        return vectorstore
 
     def _create_new_index(self) -> VectorStore:
         print("📖 Loading text document...")
+        loader = TextLoader('microwave_manual.txt', encoding='utf-8')
+        documents = loader.load()
+
+        text_splitter = RecursiveCharacterTextSplitter(
+            chunk_size=300,
+            chunk_overlap=50,
+            separators=["\n\n", "\n", "."]
+        )
+        chunks = text_splitter.split_documents(documents)
+        vectorstore = FAISS.from_documents(chunks, self.embeddings)
+        vectorstore.save_local(self.vector_store_path)
+        return vectorstore
         # TODO:
         #  1. Create Text loader:
         #       - file_path is `microwave_manual.txt`
@@ -69,7 +94,6 @@ class MicrowaveRAG:
         #  5. Create vectorstore from documents
         #  6. Save indexed data locally with index name "microwave_faiss_index"
         #  7. Return created vectorstore
-        return None
 
     def retrieve_context(self, query: str, k: int = 4, score=0.3) -> str:
         """
@@ -88,6 +112,11 @@ class MicrowaveRAG:
         #       - query=query
         #       - k=k
         #       - score_threshold=score
+        relevant_docs = self.vectorstore.similarity_search_with_relevance_scores(
+            query=query,
+            k=k,
+            score_threshold=score
+        )
 
         context_parts = []
         # TODO:
@@ -95,6 +124,10 @@ class MicrowaveRAG:
         #       - add page content to the context_parts array
         #       - print result score
         #       - print page content
+        for (doc, score) in relevant_docs:
+            context_parts.append(doc.page_content)
+            print(f"{score}\t{doc.page_content}")
+
 
         print("=" * 100)
         return "\n\n".join(context_parts) # will join all chunks ion one string with `\n\n` separator between chunks
@@ -102,7 +135,7 @@ class MicrowaveRAG:
     def augment_prompt(self, query: str, context: str) -> str:
         print(f"\n🔗 STEP 2: AUGMENTATION\n{'-' * 100}")
 
-        augmented_prompt = None #TODO: Format USER_PROMPT with context and query
+        augmented_prompt = USER_PROMPT.format(context=context, query=query) #TODO: Format USER_PROMPT with context and query
 
         print(f"{augmented_prompt}\n{'=' * 100}")
         return augmented_prompt
@@ -117,7 +150,13 @@ class MicrowaveRAG:
         #  2. Invoke llm client with messages
         #  3. print response content
         #  4. Return response content
-        return None
+        messages = [
+            SystemMessage(content=SYSTEM_PROMPT),
+            HumanMessage(content=augmented_prompt),
+        ]
+
+        response = self.llm_client.invoke(messages)
+        return response.content
 
 
 def main(rag: MicrowaveRAG):
@@ -127,13 +166,29 @@ def main(rag: MicrowaveRAG):
         user_question = input("\n> ").strip()
         #TODO:
         # Step 1: make Retrieval of context
+        context = rag.retrieve_context(user_question)
         # Step 2: Augmentation
+        augmentations = rag.augment_prompt(user_question, context)
         # Step 3: Generation
+        answer = rag.generate_answer(augmentations)
+        print(answer)
 
 
 
 main(
     MicrowaveRAG(
+        embeddings=AzureOpenAIEmbeddings(
+            deployment="text-embedding-3-small-1",
+            azure_endpoint=DIAL_URL,
+            api_key=API_KEY
+        ),
+        llm_client=AzureChatOpenAI(
+            temperature=0,
+            azure_endpoint=DIAL_URL,
+            azure_deployment="gpt-4o",
+            api_key=API_KEY,
+            api_version=""
+        )
         # TODO:
         #  1. pass embeddings:
         #       - AzureOpenAIEmbeddings
